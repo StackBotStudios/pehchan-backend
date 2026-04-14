@@ -1,0 +1,6 @@
+python3 main.py
+
+# new terminal:
+curl -s -X POST http://localhost:3001/api/swiggy/manual-scrape \
+  -H 'Content-Type: application/json' \
+  --max-time 600

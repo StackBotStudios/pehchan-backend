@@ -1,19 +1,26 @@
-import os
-from typing import Any
+from __future__ import annotations
 
-import httpx
+import asyncio
+import os
+
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from loguru import logger
+from pydantic import BaseModel, Field
 
-SWIGGY_ORDER_API = "https://www.swiggy.com/dapi/order/all"
-MAX_PAGES = 20
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
+from crawler import login as login_module
+from crawler.exceptions import (
+    AuthExpired,
+    CrawlerError,
+    LoginFailed,
+    OtpRequired,
+    RateLimited,
+    SessionNotFound,
 )
+from crawler.models import ScrapeResult
+from crawler.orchestrator import scrape_orders
+from crawler.session import SwiggySession
 
 app = FastAPI(title="Pehchan Backend")
 
@@ -25,125 +32,191 @@ app.add_middleware(
 )
 
 
-class OrdersRequest(BaseModel):
-    cookies: str
+@app.on_event("startup")
+async def _start_sweeper() -> None:
+    asyncio.create_task(login_module.sweeper_loop())
 
 
-class Transaction(BaseModel):
-    id: str
-    platform: str
-    merchant: str
-    amount: float
-    date: str
-    category: str
+class LoginStartRequest(BaseModel):
+    phone: str = Field(min_length=6, max_length=15)
 
 
-class OrdersResponse(BaseModel):
+class LoginStartResponse(BaseModel):
+    session_id: str
+    expires_in: int
+
+
+class LoginVerifyRequest(BaseModel):
+    session_id: str
+    otp: str = Field(min_length=4, max_length=8)
+
+
+class LoginVerifyResponse(BaseModel):
     success: bool
-    transactions: list[Transaction] = []
-    totalPages: int = 0
-    totalOrders: int = 0
-    error: str | None = None
 
 
-def map_order(order: dict[str, Any]) -> Transaction | None:
-    order_id = order.get("order_id")
-    raw_amount = order.get("order_total", 0)
-    try:
-        amount = float(raw_amount)
-    except (ValueError, TypeError):
-        amount = 0.0
+class OrdersRequest(BaseModel):
+    session_id: str | None = None
+    cookies: str | None = None
 
-    if not order_id or amount < 50:
-        return None
 
-    merchant = (order.get("restaurant_name") or "Unknown").strip()
-    date = order.get("order_time") or "Unknown Date"
-
-    return Transaction(
-        id=f"swiggy-{order_id}",
-        platform="swiggy",
-        merchant=merchant,
-        amount=amount,
-        date=date,
-        category="food",
-    )
+class ManualLoginResponse(BaseModel):
+    success: bool
+    session_id: str
 
 
 @app.get("/health")
-async def health():
+async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.post("/api/swiggy/orders", response_model=OrdersResponse)
-async def fetch_swiggy_orders(body: OrdersRequest):
-    cookies = body.cookies.strip()
-    if not cookies:
-        raise HTTPException(status_code=400, detail="Missing or empty cookies string")
+@app.post("/api/swiggy/login/start", response_model=LoginStartResponse)
+async def swiggy_login_start(body: LoginStartRequest) -> LoginStartResponse:
+    try:
+        result = await login_module.start_login(body.phone)
+    except LoginFailed as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except CrawlerError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return LoginStartResponse(**result)
 
-    all_transactions: list[Transaction] = []
-    last_order_id = ""
-    pages = 0
 
-    headers = {
-        "Cookie": cookies,
-        "User-Agent": USER_AGENT,
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "Referer": "https://www.swiggy.com/my-account/orders",
-        "Origin": "https://www.swiggy.com",
-    }
+@app.post("/api/swiggy/login/manual", response_model=ManualLoginResponse)
+async def swiggy_login_manual() -> ManualLoginResponse:
+    """Open a real browser window for the user to log in by hand.
+
+    Blocks until Swiggy auth cookies appear (or MANUAL_LOGIN_WAIT_SECONDS).
+    Use this when the automated login flow is blocked by WAF fingerprinting.
+    """
+    import secrets as _secrets
 
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            while pages < MAX_PAGES:
-                url = f"{SWIGGY_ORDER_API}?order_id={last_order_id}"
-                resp = await client.get(url, headers=headers)
-
-                if resp.status_code != 200:
-                    if pages == 0:
-                        raise HTTPException(
-                            status_code=401,
-                            detail=(
-                                f"Swiggy returned {resp.status_code}. "
-                                "Cookies may be expired — re-login in the browser."
-                            ),
-                        )
-                    break
-
-                data = resp.json()
-                orders = (data.get("data") or {}).get("orders") or []
-
-                if not isinstance(orders, list) or len(orders) == 0:
-                    break
-
-                for order in orders:
-                    txn = map_order(order)
-                    if txn:
-                        all_transactions.append(txn)
-
-                last_order = orders[-1]
-                next_id = str(last_order.get("order_id", ""))
-                if not next_id or next_id == last_order_id:
-                    break
-
-                last_order_id = next_id
-                pages += 1
-
-    except HTTPException:
-        raise
-    except Exception as exc:
+        session = await login_module.manual_login()
+    except LoginFailed as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except CrawlerError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    return OrdersResponse(
-        success=True,
-        transactions=all_transactions,
-        totalPages=pages + 1,
-        totalOrders=len(all_transactions),
-    )
+    session_id = _secrets.token_urlsafe(24)
+    await login_module.store.put_ready(session_id, session)
+    return ManualLoginResponse(success=True, session_id=session_id)
+
+
+@app.post("/api/swiggy/manual-scrape", response_model=ScrapeResult)
+async def swiggy_manual_scrape() -> ScrapeResult:
+    """Open a browser for human login, then scrape orders IN THE SAME BROWSER.
+
+    One-shot: login and scrape share a single authenticated browser context,
+    so requests inherit the real Chrome TLS fingerprint and cookie jar the
+    WAF just signed off on. No httpx handoff, no second browser.
+    """
+    import secrets as _secrets
+
+    from crawler import browser_api
+    from crawler.normalize import raw_to_order
+
+    try:
+        live = await login_module.manual_login_live()
+    except LoginFailed as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except CrawlerError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    request_id = _secrets.token_hex(6)
+    warnings: list[str] = []
+    try:
+        try:
+            await live.page.goto(
+                "https://www.swiggy.com/my-account/orders",
+                wait_until="domcontentloaded",
+                timeout=30000,
+            )
+            await live.page.wait_for_timeout(1500)
+        except Exception as exc:
+            logger.warning("orders page nav failed: {err}", err=exc)
+            warnings.append(f"orders_nav_failed: {type(exc).__name__}")
+
+        try:
+            raw = await browser_api.fetch_orders_in_page(
+                live.page, request_id=request_id
+            )
+        except CrawlerError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("browser_api scrape failed")
+            raise HTTPException(
+                status_code=500, detail=f"browser_api failure: {exc}"
+            ) from exc
+
+        orders = []
+        for r in raw:
+            o = raw_to_order(r, warnings)
+            if o is not None:
+                orders.append(o)
+
+        # Also cache the session for follow-up /orders calls.
+        session_id = _secrets.token_urlsafe(24)
+        await login_module.store.put_ready(session_id, live.session)
+        logger.info(
+            "manual-scrape done: {n} orders, session_id={sid} kept for reuse",
+            n=len(orders),
+            sid=session_id,
+        )
+
+        return ScrapeResult(
+            success=True,
+            source="browser",
+            orders=orders,
+            total_orders=len(orders),
+            warnings=warnings,
+        )
+    finally:
+        await live.close()
+
+
+@app.post("/api/swiggy/login/verify", response_model=LoginVerifyResponse)
+async def swiggy_login_verify(body: LoginVerifyRequest) -> LoginVerifyResponse:
+    try:
+        await login_module.verify_otp(body.session_id, body.otp)
+    except SessionNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except OtpRequired as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LoginFailed as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except CrawlerError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return LoginVerifyResponse(success=True)
+
+
+@app.post("/api/swiggy/orders", response_model=ScrapeResult)
+async def swiggy_orders(body: OrdersRequest) -> ScrapeResult:
+    if body.session_id:
+        try:
+            session = await login_module.store.get_ready(body.session_id)
+        except SessionNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+    elif body.cookies:
+        session = SwiggySession.from_cookie_header(body.cookies)
+    else:
+        raise HTTPException(
+            status_code=400, detail="provide either session_id or cookies"
+        )
+
+    try:
+        return await scrape_orders(session)
+    except AuthExpired as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except RateLimited as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except CrawlerError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("unexpected scrape failure")
+        raise HTTPException(status_code=500, detail="internal crawler error") from exc
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 3001))
-    print(f"Pehchan backend running on http://0.0.0.0:{port}")
+    logger.info("Pehchan backend running on http://0.0.0.0:{port}", port=port)
     uvicorn.run(app, host="0.0.0.0", port=port)
